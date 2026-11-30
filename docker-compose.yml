@@ -88,7 +88,10 @@ services:
       PGADMIN_ENABLE_TLS: "True"                    # serves /certs/server.cert + server.key
       PGADMIN_LISTEN_PORT: "8443"                   # unprivileged port, no extra capability needed
       PGADMIN_CONFIG_SESSION_COOKIE_SECURE: "True"  # session cookie never sent over plain HTTP
-      PGSSLROOTCERT: /certs/ca.crt                  # libpq default CA for verifying Postgres
+      # libpq default CA for verifying Postgres. Deliberately NOT set as "sslrootcert" in servers.json:
+      # in server mode pgAdmin rewrites that path into the user's storage folder, where it doesn't exist.
+      PGSSLROOTCERT: /certs/ca.crt
+      PGADMIN_REPLACE_SERVERS_ON_STARTUP: "True"    # re-sync config/pgadmin-servers.json on every start
     ports:
       - "127.0.0.1:5050:8443"
     volumes:
@@ -129,12 +132,14 @@ services:
 
   # Migration / test server: restores the latest encrypted backup from Garage on first start.
   # Archiving is off so it never writes into the production backup repo.
+  # listen_addresses= (empty) means no TCP port at all: unreachable from pgAdmin or any other
+  # container. Only local access: docker exec -it medivault_test psql -U postgres -d medivault
   medivault-test:
     <<: *pg-image
     container_name: medivault_test
     restart: unless-stopped
     entrypoint: ["test-entrypoint.sh"]
-    command: postgres -c config_file=/etc/postgresql/postgresql.conf -c archive_mode=off -c log_rotation_age=${LOG_ROTATION_MIN:-1}min
+    command: postgres -c config_file=/etc/postgresql/postgresql.conf -c archive_mode=off -c listen_addresses= -c log_rotation_age=${LOG_ROTATION_MIN:-1}min
     environment:
       <<: *pgbackrest-env
     volumes:
