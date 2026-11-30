@@ -85,12 +85,10 @@ pgAdmin credentials are in `.env.example` (`PGADMIN_EMAIL`, `PGADMIN_PASSWORD`).
 
 1. Open **https://localhost:5050** and log in with `PGADMIN_EMAIL` / `PGADMIN_PASSWORD` from `.env`.
    The first time, the browser warns about the certificate until you trust the lab CA (see section 12).
-2. Two servers are already listed under **MediVault** (from `config/pgadmin-servers.json`):
-   - **MediVault**: host `medivault-db`, the main database
-   - **MediVault test server**: host `medivault-test`, the copy restored from backups
-3. Open one and enter the password for `dr_house` (from `.env`). To log in as someone else, right-click the server → **Properties** → **Connection** → change **Username**.
+2. The **MediVault** server (host `medivault-db`) is already listed (from `config/pgadmin-servers.json`). The test server is deliberately not reachable from pgAdmin (see section 11).
+3. Open it and enter the password for `dr_house` (from `.env`). To log in as someone else, right-click the server → **Properties** → **Connection** → change **Username**.
 
-Both entries use `sslmode=verify-full`: pgAdmin refuses to connect unless the server presents a certificate signed by the lab CA **and** issued for that host name. If you add a server by hand, set the same thing on the **Parameters** tab (`SSL mode = verify-full`, `Root certificate = /certs/ca.crt`) and always use the host name, not an IP address.
+Both entries use `sslmode=verify-full`: pgAdmin refuses to connect unless the server presents a certificate signed by the lab CA **and** issued for that host name. If you add a server by hand, set **SSL mode = verify-full** on the **Parameters** tab, leave **Root certificate** empty (pgAdmin would look for it inside its own storage folder; the container already points libpq at the lab CA via `PGSSLROOTCERT`), and always use the host name, not an IP address.
 
 > The `postgres` superuser is blocked over TCP by pg_hba.conf. Use `docker exec` to reach it (see section 6).
 
@@ -332,7 +330,11 @@ docker logs medivault_postgres | grep "\[backup\]"                     # backup 
 ### Migration / test server
 `medivault_test` restores the latest encrypted backup on first start (proving backups actually restore), with archiving off so it never writes to the production repo. Run migrations there first, then on production.
 
+It has **no network port** (`listen_addresses` is empty): pgAdmin and every other container are refused. It still pulls backups from Garage, since that connection goes outward. The only way in is a shell on the container itself (password = `POSTGRES_PASSWORD`, restored from the backup):
+
 ```bash
+docker exec -it medivault_test psql -U postgres -d medivault
+
 # Refresh the test server to the newest backup
 docker compose rm -sfv medivault-test && docker compose up -d medivault-test
 ```
@@ -366,7 +368,7 @@ Garage has no S3 Object Lock (WORM): off-box copies are protected by key separat
 | Connection | Protection |
 |---|---|
 | Browser → pgAdmin | HTTPS, TLS 1.3, certificate for `localhost` / `127.0.0.1`; session cookie `Secure` + `HttpOnly` |
-| pgAdmin → Postgres (main and test) | TLS 1.3, `sslmode=verify-full` against the lab CA |
+| pgAdmin → Postgres | TLS 1.3, `sslmode=verify-full` against the lab CA (test server: no TCP at all) |
 | Any other TCP client → Postgres | TLS required (`hostssl`); plaintext logins are rejected |
 | Backups, WAL, logs → Garage | HTTPS (Caddy) + AES-256 encryption of the data itself |
 | `docker exec`, backup loop, log shipper | Unix socket, never leaves the container host, no TLS needed |
