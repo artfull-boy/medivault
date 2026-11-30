@@ -40,12 +40,23 @@ services:
       <<: *pgbackrest-env
       BACKUP_FULL_INTERVAL_MIN: ${BACKUP_FULL_INTERVAL_MIN:-15}
       BACKUP_INCR_INTERVAL_MIN: ${BACKUP_INCR_INTERVAL_MIN:-5}
+      # Second, local repository in this container (own volume, same AES-256 key). Only the DB
+      # container defines it: the test server keeps restoring from Garage (repo1).
+      BACKUP_REPOS: "1 2"
+      PGBACKREST_REPO2_TYPE: posix
+      PGBACKREST_REPO2_PATH: /var/lib/pgbackrest
+      PGBACKREST_REPO2_CIPHER_TYPE: aes-256-cbc
+      PGBACKREST_REPO2_CIPHER_PASS: ${BACKUP_ENC_KEY}
+      PGBACKREST_REPO2_RETENTION_FULL: ${BACKUP_RETENTION_FULL:-4}
       POSTGRES_USER: ${POSTGRES_USER:-postgres}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
       POSTGRES_DB: ${POSTGRES_DB:-medivault}
       MEDIVAULT_ENC_KEY: ${MEDIVAULT_ENC_KEY}
       PW_DR_HOUSE: ${PW_DR_HOUSE}
       PW_DR_WILSON: ${PW_DR_WILSON}
+      PW_DR_LEFEBVRE: ${PW_DR_LEFEBVRE}
+      PW_DR_NGUYEN: ${PW_DR_NGUYEN}
+      PW_DR_ROSSI: ${PW_DR_ROSSI}
       PW_NURSE_JOY: ${PW_NURSE_JOY}
       PW_RECEP_PAM: ${PW_RECEP_PAM}
       PW_PAT_ALICE: ${PW_PAT_ALICE}
@@ -59,17 +70,23 @@ services:
       - pgdata:/var/lib/postgresql/data
       - pgsocket:/var/run/postgresql
       - pglogs:/var/log/postgresql
+      - pgbackrest-local:/var/lib/pgbackrest      # copy 1 of 3: local encrypted repo (repo2)
       - ./init-scripts:/docker-entrypoint-initdb.d:ro
       - ./config/pg_hba.conf:/etc/postgresql/pg_hba.conf:ro
       - ./config/postgresql.conf:/etc/postgresql/postgresql.conf:ro
+      - certs:/certs:ro
     command: postgres -c config_file=/etc/postgresql/postgresql.conf -c log_rotation_age=${LOG_ROTATION_MIN:-1}min
     depends_on:
       garage-init:
+        condition: service_completed_successfully
+      cert-init:
         condition: service_completed_successfully
     networks:
       medivault-net:
         ipv4_address: 172.28.0.2
 
+  # pgAdmin over HTTPS (https://127.0.0.1:5050). Its connections to Postgres use TLS with
+  # sslmode=verify-full: the server certificate must be signed by the lab CA and match the host name.
   pgadmin:
     image: dpage/pgadmin4:latest
     container_name: medivault_pgadmin
@@ -77,10 +94,23 @@ services:
     environment:
       PGADMIN_DEFAULT_EMAIL: ${PGADMIN_EMAIL:-admin@medivault.lu}
       PGADMIN_DEFAULT_PASSWORD: ${PGADMIN_PASSWORD:-admin123}
+      PGADMIN_ENABLE_TLS: "True"                    # serves /certs/server.cert + server.key
+      PGADMIN_LISTEN_PORT: "8443"                   # unprivileged port, no extra capability needed
+      PGADMIN_CONFIG_SESSION_COOKIE_SECURE: "True"  # session cookie never sent over plain HTTP
+      # libpq default CA for verifying Postgres. Deliberately NOT set as "sslrootcert" in servers.json:
+      # in server mode pgAdmin rewrites that path into the user's storage folder, where it doesn't exist.
+      PGSSLROOTCERT: /certs/ca.crt
+      PGADMIN_REPLACE_SERVERS_ON_STARTUP: "True"    # re-sync config/pgadmin-servers.json on every start
     ports:
-      - "127.0.0.1:5050:80"
+      - "127.0.0.1:5050:8443"
+    volumes:
+      - certs:/certs:ro
+      - ./config/pgadmin-servers.json:/pgadmin4/servers.json:ro
     depends_on:
-      - medivault-db
+      medivault-db:
+        condition: service_started
+      cert-init:
+        condition: service_completed_successfully
     networks:
       medivault-net:
         ipv4_address: 172.28.0.3
@@ -111,22 +141,54 @@ services:
 
   # Migration / test server: restores the latest encrypted backup from Garage on first start.
   # Archiving is off so it never writes into the production backup repo.
+  # listen_addresses= (empty) means no TCP port at all: unreachable from pgAdmin or any other
+  # container. Only local access: docker exec -it medivault_test psql -U postgres -d medivault
   medivault-test:
     <<: *pg-image
     container_name: medivault_test
     restart: unless-stopped
     entrypoint: ["test-entrypoint.sh"]
-    command: postgres -c config_file=/etc/postgresql/postgresql.conf -c archive_mode=off -c log_rotation_age=${LOG_ROTATION_MIN:-1}min
+    command: postgres -c config_file=/etc/postgresql/postgresql.conf -c archive_mode=off -c listen_addresses= -c log_rotation_age=${LOG_ROTATION_MIN:-1}min
     environment:
       <<: *pgbackrest-env
     volumes:
       - ./config/pg_hba.conf:/etc/postgresql/pg_hba.conf:ro
       - ./config/postgresql.conf:/etc/postgresql/postgresql.conf:ro
+      - certs:/certs:ro
     depends_on:
       - medivault-db
     networks:
       medivault-net:
         ipv4_address: 172.28.0.14
+
+  # Copy 3 of 3: on-site mirror of the encrypted local repo (repo2). Reads it READ-ONLY, has no
+  # network and no keys; keeps its own copy even if the DB container's repo is wiped.
+  backup-mirror:
+    image: rclone/rclone:1.68.2
+    container_name: medivault_backup_mirror
+    restart: unless-stopped
+    network_mode: none
+    entrypoint: ["sh", "/backup-mirror.sh"]
+    environment:
+      MIRROR_INTERVAL_MIN: ${MIRROR_INTERVAL_MIN:-5}
+      MIRROR_KEEP_DAYS: ${MIRROR_KEEP_DAYS:-7}
+    volumes:
+      - ./infra/backup-mirror.sh:/backup-mirror.sh:ro
+      - pgbackrest-local:/source:ro
+      - backup-onsite:/onsite
+    depends_on:
+      - medivault-db
+
+  # One-shot: lab CA + TLS certificates for Postgres and pgAdmin (skipped when they already exist).
+  cert-init:
+    <<: *pg-image
+    container_name: medivault_cert_init
+    restart: "no"
+    user: root
+    entrypoint: ["cert-init.sh"]
+    network_mode: none
+    volumes:
+      - certs:/certs
 
   # Garage: self-hosted S3-compatible object storage. No ports published.
   garage:
@@ -189,5 +251,8 @@ volumes:
   pgdata:
   pgsocket:
   pglogs:
+  certs:
+  pgbackrest-local:
+  backup-onsite:
   garage-meta:
   garage-data:
