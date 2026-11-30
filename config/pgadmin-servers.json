@@ -1,0 +1,28 @@
+{
+  "Servers": {
+    "1": {
+      "Name": "MediVault",
+      "Group": "MediVault",
+      "Host": "medivault-db",
+      "Port": 5432,
+      "MaintenanceDB": "medivault",
+      "Username": "dr_house",
+      "ConnectionParameters": {
+        "sslmode": "verify-full",
+        "sslrootcert": "/certs/ca.crt"
+      }
+    },
+    "2": {
+      "Name": "MediVault test server",
+      "Group": "MediVault",
+      "Host": "medivault-test",
+      "Port": 5432,
+      "MaintenanceDB": "medivault",
+      "Username": "dr_house",
+      "ConnectionParameters": {
+        "sslmode": "verify-full",
+        "sslrootcert": "/certs/ca.crt"
+      }
+    }
+  }
+}

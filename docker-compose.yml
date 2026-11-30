@@ -46,6 +46,9 @@ services:
       MEDIVAULT_ENC_KEY: ${MEDIVAULT_ENC_KEY}
       PW_DR_HOUSE: ${PW_DR_HOUSE}
       PW_DR_WILSON: ${PW_DR_WILSON}
+      PW_DR_LEFEBVRE: ${PW_DR_LEFEBVRE}
+      PW_DR_NGUYEN: ${PW_DR_NGUYEN}
+      PW_DR_ROSSI: ${PW_DR_ROSSI}
       PW_NURSE_JOY: ${PW_NURSE_JOY}
       PW_RECEP_PAM: ${PW_RECEP_PAM}
       PW_PAT_ALICE: ${PW_PAT_ALICE}
@@ -62,14 +65,19 @@ services:
       - ./init-scripts:/docker-entrypoint-initdb.d:ro
       - ./config/pg_hba.conf:/etc/postgresql/pg_hba.conf:ro
       - ./config/postgresql.conf:/etc/postgresql/postgresql.conf:ro
+      - certs:/certs:ro
     command: postgres -c config_file=/etc/postgresql/postgresql.conf -c log_rotation_age=${LOG_ROTATION_MIN:-1}min
     depends_on:
       garage-init:
+        condition: service_completed_successfully
+      cert-init:
         condition: service_completed_successfully
     networks:
       medivault-net:
         ipv4_address: 172.28.0.2
 
+  # pgAdmin over HTTPS (https://127.0.0.1:5050). Its connections to Postgres use TLS with
+  # sslmode=verify-full: the server certificate must be signed by the lab CA and match the host name.
   pgadmin:
     image: dpage/pgadmin4:latest
     container_name: medivault_pgadmin
@@ -77,10 +85,20 @@ services:
     environment:
       PGADMIN_DEFAULT_EMAIL: ${PGADMIN_EMAIL:-admin@medivault.lu}
       PGADMIN_DEFAULT_PASSWORD: ${PGADMIN_PASSWORD:-admin123}
+      PGADMIN_ENABLE_TLS: "True"                    # serves /certs/server.cert + server.key
+      PGADMIN_LISTEN_PORT: "8443"                   # unprivileged port, no extra capability needed
+      PGADMIN_CONFIG_SESSION_COOKIE_SECURE: "True"  # session cookie never sent over plain HTTP
+      PGSSLROOTCERT: /certs/ca.crt                  # libpq default CA for verifying Postgres
     ports:
-      - "127.0.0.1:5050:80"
+      - "127.0.0.1:5050:8443"
+    volumes:
+      - certs:/certs:ro
+      - ./config/pgadmin-servers.json:/pgadmin4/servers.json:ro
     depends_on:
-      - medivault-db
+      medivault-db:
+        condition: service_started
+      cert-init:
+        condition: service_completed_successfully
     networks:
       medivault-net:
         ipv4_address: 172.28.0.3
@@ -122,11 +140,23 @@ services:
     volumes:
       - ./config/pg_hba.conf:/etc/postgresql/pg_hba.conf:ro
       - ./config/postgresql.conf:/etc/postgresql/postgresql.conf:ro
+      - certs:/certs:ro
     depends_on:
       - medivault-db
     networks:
       medivault-net:
         ipv4_address: 172.28.0.14
+
+  # One-shot: lab CA + TLS certificates for Postgres and pgAdmin (skipped when they already exist).
+  cert-init:
+    <<: *pg-image
+    container_name: medivault_cert_init
+    restart: "no"
+    user: root
+    entrypoint: ["cert-init.sh"]
+    network_mode: none
+    volumes:
+      - certs:/certs
 
   # Garage: self-hosted S3-compatible object storage. No ports published.
   garage:
@@ -189,5 +219,6 @@ volumes:
   pgdata:
   pgsocket:
   pglogs:
+  certs:
   garage-meta:
   garage-data:
