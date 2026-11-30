@@ -12,12 +12,12 @@ local   all        all                              scram-sha-256
 host    all        postgres    0.0.0.0/0            reject
 host    all        postgres    ::/0                 reject
 
-# [3] TCP — pgAdmin container only (fixed IP defined in docker-compose.yml)
-host    medivault  all         172.28.0.3/32        scram-sha-256
+# [3] TCP — pgAdmin container only (fixed IP defined in docker-compose.yml), TLS required
+hostssl medivault  all         172.28.0.3/32        scram-sha-256
 
-# [4] TCP — Trusted external IP (set TRUSTED_IP in .env, then run scripts/setup.sh)
-host    medivault  all         TRUSTED_IP_HERE/32   scram-sha-256
+# [4] TCP — Trusted external IP (set TRUSTED_IP in .env, then run scripts/setup.sh), TLS required
+hostssl medivault  all         TRUSTED_IP_HERE/32   scram-sha-256
 
-# [5] Reject everything else
+# [5] Reject everything else — including any non-TLS attempt from the hosts above
 host    all        all         0.0.0.0/0            reject
 host    all        all         ::/0                 reject
