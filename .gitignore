@@ -3,3 +3,4 @@ backups/*.sql*
 backups/*.dump*
 config/pg_hba.conf
 config/set-passwords.sql
+medivault-ca.crt

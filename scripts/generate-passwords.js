@@ -17,6 +17,9 @@ const gen = {
   MEDIVAULT_ENC_KEY: pwd(48),  // column-level encryption key
   PW_DR_HOUSE:       pwd(32),
   PW_DR_WILSON:      pwd(32),
+  PW_DR_LEFEBVRE:    pwd(32),
+  PW_DR_NGUYEN:      pwd(32),
+  PW_DR_ROSSI:       pwd(32),
   PW_NURSE_JOY:      pwd(32),
   PW_RECEP_PAM:      pwd(32),
   PW_PAT_ALICE:      pwd(32),
@@ -51,6 +54,9 @@ fs.mkdirSync(configDir, { recursive: true });
 const userMap = [
   ['dr_house',    gen.PW_DR_HOUSE],
   ['dr_wilson',   gen.PW_DR_WILSON],
+  ['dr_lefebvre', gen.PW_DR_LEFEBVRE],
+  ['dr_nguyen',   gen.PW_DR_NGUYEN],
+  ['dr_rossi',    gen.PW_DR_ROSSI],
   ['nurse_joy',   gen.PW_NURSE_JOY],
   ['recep_pam',   gen.PW_RECEP_PAM],
   ['pat_alice',   gen.PW_PAT_ALICE],

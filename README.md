@@ -2,6 +2,62 @@
 
 A containerized **PostgreSQL 16** database environment for an outpatient medical clinic, featuring Role-Based Access Control (RBAC), Row-Level Security (RLS), column-level encryption (`pgcrypto`), and a tamper-evident SHA-256 hash-chained audit log.
 
+## Architecture
+
+```mermaid
+flowchart TB
+    user["Browser on your PC"]
+
+    subgraph net["Docker network medivault-net 172.28.0.0/24 (no database port published)"]
+        pgadmin["pgAdmin 4<br/>medivault_pgadmin<br/>172.28.0.3"]
+
+        subgraph dbc["medivault_postgres 172.28.0.2"]
+            pg[("PostgreSQL 16<br/>RBAC + RLS + pgcrypto<br/>pgaudit, append-only AuditLog")]
+            loop["backup-loop<br/>pgBackRest full + incremental<br/>AES-256 encryption here"]
+            repo2[("copy 1: repo2<br/>local encrypted repo")]
+        end
+
+        mirror[("copy 3: medivault_backup_mirror<br/>on-site mirror, no network")]
+
+        logship["medivault_logship 172.28.0.13<br/>log shipper + audit anchors<br/>runs as aud_smith"]
+        test[("medivault_test 172.28.0.14<br/>restored copy for migrations<br/>no TCP port")]
+        tls["garage-tls 172.28.0.11<br/>Caddy HTTPS proxy"]
+
+        subgraph s3["medivault_garage 172.28.0.10 (S3 storage)"]
+            bb[("copy 2: medivault-backups<br/>key: postgres")]
+            ab[("medivault-audit<br/>key: audit-shipper")]
+        end
+
+        certs[["cert-init (one-shot)<br/>lab CA + TLS certificates"]]
+        ginit[["garage-init (one-shot)<br/>buckets + access keys"]]
+    end
+
+    user -->|"HTTPS, TLS 1.3<br/>https://localhost:5050"| pgadmin
+    pgadmin -->|"TLS 1.3, verify-full"| pg
+    pg -->|"WAL archive, AES-256"| tls
+    loop -->|"backups, AES-256"| tls
+    loop --> repo2
+    repo2 -->|"read-only copy"| mirror
+    logship -->|"logs + anchors"| tls
+    tls --> bb
+    tls --> ab
+    bb -->|"restore on first start"| test
+    logship -.->|"Unix socket + shared log volume"| pg
+    certs -.-> pg
+    certs -.-> pgadmin
+    ginit -.-> s3
+```
+
+| Arrow | What travels on it | Protection |
+|---|---|---|
+| Browser → pgAdmin | the web UI | HTTPS, TLS 1.3 (lab CA), `Secure` cookies, bound to `127.0.0.1` only |
+| pgAdmin → PostgreSQL | SQL queries and results | TLS 1.3, certificate and host name verified (`verify-full`); plaintext logins rejected |
+| PostgreSQL → Garage | WAL (every change) and full/incremental backups | encrypted with AES-256 **inside** the database container, then sent over HTTPS |
+| backup-loop → repo2 → mirror | the same encrypted backups, kept locally and copied on-site | mirror reads repo2 read-only, has no network and no keys |
+| Log shipper → Garage | server logs (errors, logins, pgaudit) + audit-chain anchors | HTTPS; separate bucket and key the database container never holds |
+| Garage → test server | latest backup, decrypted and replayed | test server has no network port, only `docker exec` reaches it |
+| Dotted lines | setup and local access | one-shot init containers, Unix socket (never leaves the host) |
+
 ---
 
 ## 1. Quick Start
@@ -43,13 +99,13 @@ docker compose down -v && docker compose up -d
 ```
 Windows browser
       │
-      │  http://localhost:5050
+      │  https://localhost:5050   (TLS 1.3, lab CA)
       ▼
 ┌─────────────────────┐
 │   pgAdmin 4 (web)   │  container: medivault_pgadmin  172.28.0.3
 │   port 5050 only    │
 └──────────┬──────────┘
-           │  Docker-internal TCP  172.28.0.2:5432
+           │  TLS 1.3, sslmode=verify-full  172.28.0.2:5432
            ▼
 ┌─────────────────────┐
 │   PostgreSQL 16     │  container: medivault_postgres  172.28.0.2
@@ -74,7 +130,7 @@ Windows browser
 
 | Service | Container | Published Port | URL |
 |---------|-----------|---------------|-----|
-| pgAdmin 4 | `medivault_pgadmin` | `127.0.0.1:5050` | http://localhost:5050 |
+| pgAdmin 4 | `medivault_pgadmin` | `127.0.0.1:5050` | https://localhost:5050 |
 | PostgreSQL 16 | `medivault_postgres` | **none** | internal only (`medivault-db:5432`) |
 
 pgAdmin credentials are in `.env.example` (`PGADMIN_EMAIL`, `PGADMIN_PASSWORD`).
@@ -83,15 +139,12 @@ pgAdmin credentials are in `.env.example` (`PGADMIN_EMAIL`, `PGADMIN_PASSWORD`).
 
 ## 4. Connecting pgAdmin to the Database
 
-1. Open **http://localhost:5050** and log in with the pgAdmin credentials from `.env.example`.
-2. Click **Add New Server**.
-3. **General** tab → Name: `MediVault`
-4. **Connection** tab:
-   - Host: `medivault-db` *(Docker service name — not localhost)*
-   - Port: `5432`
-   - Database: `medivault`
-   - Username: any app user (e.g. `dr_house`) — see `.env.example` for the password
-5. Click **Save**.
+1. Open **https://localhost:5050** and log in with `PGADMIN_EMAIL` / `PGADMIN_PASSWORD` from `.env`.
+   The first time, the browser warns about the certificate until you trust the lab CA (see section 12).
+2. The **MediVault** server (host `medivault-db`) is already listed (from `config/pgadmin-servers.json`). The test server is deliberately not reachable from pgAdmin (see section 11).
+3. Open it and enter the password for `dr_house` (from `.env`). To log in as someone else, right-click the server → **Properties** → **Connection** → change **Username**.
+
+Both entries use `sslmode=verify-full`: pgAdmin refuses to connect unless the server presents a certificate signed by the lab CA **and** issued for that host name. If you add a server by hand, set **SSL mode = verify-full** on the **Parameters** tab, leave **Root certificate** empty (pgAdmin would look for it inside its own storage folder; the container already points libpq at the lab CA via `PGSSLROOTCERT`), and always use the host name, not an IP address.
 
 > The `postgres` superuser is blocked over TCP by pg_hba.conf. Use `docker exec` to reach it (see section 6).
 
@@ -105,6 +158,9 @@ Passwords are generated by `node scripts/generate-passwords.js` and stored in `.
 |----------|------|-------|
 | `dr_house` | `role_doctor` | Sees only patients with appointments with him; full MedicalRecord access |
 | `dr_wilson` | `role_doctor` | Same scope, different patient set |
+| `dr_lefebvre` | `role_doctor` | Cardiology; also sees Alice (cross-doctor demo) |
+| `dr_nguyen` | `role_doctor` | Pediatrics; child patients only |
+| `dr_rossi` | `role_doctor` | Dermatology |
 | `nurse_joy` | `role_nurse` | Read-only on Patient/Appointment; writes `vital_signs` only |
 | `recep_pam` | `role_receptionist` | Manages patient contact data and appointments (no delete) |
 | `pat_alice` | `role_patient` | Sees only her own rows across all tables |
@@ -246,6 +302,7 @@ medivault/
 ├── README.md
 ├── config/
 │   ├── postgresql.conf             # Logging, pgaudit, WAL archiving (main + test server)
+│   ├── pgadmin-servers.json        # Pre-registered pgAdmin servers (TLS verify-full)
 │   ├── pg_hba.conf.template        # Auth rules template (TRUSTED_IP substituted by setup.sh)
 │   ├── pg_hba.conf                 # Generated — do not commit (in .gitignore)
 │   └── set-passwords.sql           # Generated — password rotation script (in .gitignore)
@@ -262,10 +319,12 @@ medivault/
 ├── infra/
 │   ├── postgres.Dockerfile         # postgres:16 + pgaudit + pgBackRest
 │   ├── db-entrypoint.sh            # Starts backup-loop.sh inside the DB container
-│   ├── backup-loop.sh              # Full/incr backups, encrypted on the DB server
+│   ├── backup-loop.sh              # Full/incr backups to repo1 (Garage) + repo2 (local), encrypted on the DB server
+│   ├── backup-mirror.sh            # On-site mirror of repo2 (read-only source, no network)
 │   ├── log-shipper.sh              # Ships + prunes logs, saves audit anchors
 │   ├── verify-audit.sh             # In-DB chain check + off-box anchor check
 │   ├── test-entrypoint.sh          # Test server: restore latest backup, then start
+│   ├── cert-init.sh                # Lab CA + TLS certs for Postgres and pgAdmin
 │   ├── garage-init.sh              # Buckets + access keys
 │   ├── garage.toml / Caddyfile     # Garage S3 + TLS proxy
 └── scripts/
@@ -295,15 +354,15 @@ pg_hba.conf rules (see `config/pg_hba.conf.template`):
 |------|-------|--------|
 | Local Unix socket | all users | scram-sha-256 |
 | TCP from any IP | `postgres` user | reject |
-| TCP from `172.28.0.3/32` | app users | scram-sha-256 |
-| TCP from `TRUSTED_IP/32` | app users | scram-sha-256 |
-| TCP from anywhere else | all | reject |
+| TCP **with TLS** from `172.28.0.3/32` (`hostssl`) | app users | scram-sha-256 |
+| TCP **with TLS** from `TRUSTED_IP/32` (`hostssl`) | app users | scram-sha-256 |
+| TCP without TLS, or from anywhere else | all | reject |
 
 ---
 
 ## 11. Backups, Migration/Test Server & Logs
 
-### Backups — pgBackRest (physical) → Garage (S3)
+### Backups — pgBackRest (physical), 3 encrypted copies
 | Setting (.env) | Default | Meaning |
 |---|---|---|
 | `BACKUP_FULL_INTERVAL_MIN` | 15 | full backup interval (test value) |
@@ -311,24 +370,49 @@ pg_hba.conf rules (see `config/pg_hba.conf.template`):
 | `BACKUP_RETENTION_FULL` | 4 | full backups kept (older ones + their incrementals expire) |
 | `LOG_ROTATION_MIN` | 1 | new server log file every N minutes |
 | `LOG_KEEP_DAYS` | 7 | days to keep already-shipped logs locally |
+| `MIRROR_INTERVAL_MIN` | 5 | how often the on-site mirror copies the local repo |
+| `MIRROR_KEEP_DAYS` | 7 | days the on-site mirror keeps files after they expire elsewhere |
 | `BACKUP_ENC_KEY` | generated | AES-256-CBC passphrase for every repo file (backups **and** WAL) |
 
-Backups run **inside the database container** (`infra/backup-loop.sh`): pgBackRest reads the data files locally, compresses and AES-256-encrypts them there, and only ciphertext is sent to Garage. `medivault_logship` has no access to the data files, the backup key or the superuser password; it connects as the auditor `aud_smith`.
+Backups run **inside the database container** (`infra/backup-loop.sh`): pgBackRest reads the data files locally, compresses and AES-256-encrypts them there, and writes each backup to two repositories. A mirror container then keeps a third copy:
+
+| Copy | Where | Written by | Survives |
+|---|---|---|---|
+| 1. `repo2` | `/var/lib/pgbackrest` in `medivault_postgres` (volume `pgbackrest-local`) | pgBackRest, every backup + all WAL | Garage outage; fastest restore |
+| 2. `repo1` | Garage bucket `medivault-backups` (S3, over HTTPS) | pgBackRest, every backup + all WAL | loss of the DB container and its volumes |
+| 3. on-site mirror | `medivault_backup_mirror` (volume `backup-onsite`) | `infra/backup-mirror.sh`, copies `repo2` every `MIRROR_INTERVAL_MIN` | `repo2` being wiped or corrupted; Garage outage |
+
+All three hold the same ciphertext; none can be read without `BACKUP_ENC_KEY`. The mirror is deliberately weak in privileges: it mounts `repo2` **read-only**, has **no network** and **no keys**, and uses `copy` (not `sync`), so deleting backups in the DB container does not delete its copy. It copies from the local repo rather than from S3 because pulling data back out of a cloud bucket is billed (egress); uploads to S3 are free. `medivault_logship` has no access to the data files, the backup key or the superuser password; it connects as the auditor `aud_smith`.
 
 WAL is archived continuously (`archive_timeout=60`), so restores are point-in-time, not just to the last backup.
 
 ```bash
-docker exec -u postgres medivault_postgres pgbackrest info               # list backups
+docker exec -u postgres medivault_postgres pgbackrest info               # list backups in repo1 + repo2
 docker exec -u postgres medivault_postgres pgbackrest --type=full backup # on-demand backup
-docker logs medivault_postgres | grep "\[backup\]"                     # backup history
+docker logs medivault_postgres | grep "\[backup\]"                     # backup history (per repo)
+docker logs medivault_backup_mirror                                    # on-site mirror status
 ```
 
 **Access control:** Garage has no public buckets. S3 user `postgres` (secret = sha256 of `POSTGRES_PASSWORD`) is the only key on `medivault-backups`; S3 user `audit-shipper` is the only key on `medivault-audit` and is held only by `medivault_logship` — the DB container never sees it.
 
+**Restore from the on-site copy alone** (Garage and the DB container both gone). Run from the project folder; it starts a throwaway Postgres that sees only the mirror volume:
+
+```bash
+docker run --rm -it --network none -u postgres -v medivault_backup-onsite:/onsite:ro \
+  -e PGBACKREST_STANZA=medivault -e PGBACKREST_REPO1_PATH=/onsite/pgbackrest \
+  -e PGBACKREST_REPO1_CIPHER_TYPE=aes-256-cbc -e PGBACKREST_REPO1_CIPHER_PASS="<BACKUP_ENC_KEY from .env>" \
+  -e PGBACKREST_PG1_PATH=/tmp/restored -e PGBACKREST_LOG_LEVEL_FILE=off \
+  --entrypoint sh medivault-postgres:16 -c "pgbackrest restore --archive-mode=off && bash"
+```
+
 ### Migration / test server
 `medivault_test` restores the latest encrypted backup on first start (proving backups actually restore), with archiving off so it never writes to the production repo. Run migrations there first, then on production.
 
+It has **no network port** (`listen_addresses` is empty): pgAdmin and every other container are refused. It still pulls backups from Garage, since that connection goes outward. The only way in is a shell on the container itself (password = `POSTGRES_PASSWORD`, restored from the backup):
+
 ```bash
+docker exec -it medivault_test psql -U postgres -d medivault
+
 # Refresh the test server to the newest backup
 docker compose rm -sfv medivault-test && docker compose up -d medivault-test
 ```
@@ -354,3 +438,34 @@ docker exec medivault_logship verify-audit.sh  # exit 0 = intact, 1 = tampered, 
 ```
 
 Garage has no S3 Object Lock (WORM): off-box copies are protected by key separation, not by storage-level immutability.
+
+---
+
+## 12. TLS (encryption in transit)
+
+| Connection | Protection |
+|---|---|
+| Browser → pgAdmin | HTTPS, TLS 1.3, certificate for `localhost` / `127.0.0.1`; session cookie `Secure` + `HttpOnly` |
+| pgAdmin → Postgres | TLS 1.3, `sslmode=verify-full` against the lab CA (test server: no TCP at all) |
+| Any other TCP client → Postgres | TLS required (`hostssl`); plaintext logins are rejected |
+| Backups, WAL, logs → Garage | HTTPS (Caddy) + AES-256 encryption of the data itself |
+| `docker exec`, backup loop, log shipper | Unix socket, never leaves the container host, no TLS needed |
+
+**Certificates.** `cert-init` runs once and stores everything in the `medivault_certs` volume: a private lab CA (`ca.crt`), a Postgres certificate valid for `medivault-db` and `medivault-test`, and a pgAdmin certificate. Each private key is `0600` and owned only by the service that uses it. The CA private key is deleted right after signing, so this CA can never issue another certificate.
+
+**Trust the lab CA in your browser** (removes the warning). Export it:
+
+```bash
+docker cp medivault_postgres:/certs/ca.crt ./medivault-ca.crt
+```
+
+Then on Windows, double-click `medivault-ca.crt` → **Install Certificate** → **Current User** → **Place all certificates in: Trusted Root Certification Authorities**. Remove it from the same store when the project is over. Without this step the traffic is still encrypted; the browser just cannot confirm who it is talking to.
+
+**Check a connection is encrypted** (in the pgAdmin query tool):
+
+```sql
+SELECT ssl, version, cipher FROM pg_stat_ssl WHERE pid = pg_backend_pid();
+-- true | TLSv1.3 | TLS_AES_256_GCM_SHA384
+```
+
+**Regenerate certificates** (for example after adding a host name): `docker compose down`, `docker volume rm medivault_certs`, `docker compose up -d`.
