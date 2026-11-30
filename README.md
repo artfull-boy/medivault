@@ -2,6 +2,62 @@
 
 A containerized **PostgreSQL 16** database environment for an outpatient medical clinic, featuring Role-Based Access Control (RBAC), Row-Level Security (RLS), column-level encryption (`pgcrypto`), and a tamper-evident SHA-256 hash-chained audit log.
 
+## Architecture
+
+```mermaid
+flowchart TB
+    user["Browser on your PC"]
+
+    subgraph net["Docker network medivault-net 172.28.0.0/24 (no database port published)"]
+        pgadmin["pgAdmin 4<br/>medivault_pgadmin<br/>172.28.0.3"]
+
+        subgraph dbc["medivault_postgres 172.28.0.2"]
+            pg[("PostgreSQL 16<br/>RBAC + RLS + pgcrypto<br/>pgaudit, append-only AuditLog")]
+            loop["backup-loop<br/>pgBackRest full + incremental<br/>AES-256 encryption here"]
+            repo2[("copy 1: repo2<br/>local encrypted repo")]
+        end
+
+        mirror[("copy 3: medivault_backup_mirror<br/>on-site mirror, no network")]
+
+        logship["medivault_logship 172.28.0.13<br/>log shipper + audit anchors<br/>runs as aud_smith"]
+        test[("medivault_test 172.28.0.14<br/>restored copy for migrations<br/>no TCP port")]
+        tls["garage-tls 172.28.0.11<br/>Caddy HTTPS proxy"]
+
+        subgraph s3["medivault_garage 172.28.0.10 (S3 storage)"]
+            bb[("copy 2: medivault-backups<br/>key: postgres")]
+            ab[("medivault-audit<br/>key: audit-shipper")]
+        end
+
+        certs[["cert-init (one-shot)<br/>lab CA + TLS certificates"]]
+        ginit[["garage-init (one-shot)<br/>buckets + access keys"]]
+    end
+
+    user -->|"HTTPS, TLS 1.3<br/>https://localhost:5050"| pgadmin
+    pgadmin -->|"TLS 1.3, verify-full"| pg
+    pg -->|"WAL archive, AES-256"| tls
+    loop -->|"backups, AES-256"| tls
+    loop --> repo2
+    repo2 -->|"read-only copy"| mirror
+    logship -->|"logs + anchors"| tls
+    tls --> bb
+    tls --> ab
+    bb -->|"restore on first start"| test
+    logship -.->|"Unix socket + shared log volume"| pg
+    certs -.-> pg
+    certs -.-> pgadmin
+    ginit -.-> s3
+```
+
+| Arrow | What travels on it | Protection |
+|---|---|---|
+| Browser → pgAdmin | the web UI | HTTPS, TLS 1.3 (lab CA), `Secure` cookies, bound to `127.0.0.1` only |
+| pgAdmin → PostgreSQL | SQL queries and results | TLS 1.3, certificate and host name verified (`verify-full`); plaintext logins rejected |
+| PostgreSQL → Garage | WAL (every change) and full/incremental backups | encrypted with AES-256 **inside** the database container, then sent over HTTPS |
+| backup-loop → repo2 → mirror | the same encrypted backups, kept locally and copied on-site | mirror reads repo2 read-only, has no network and no keys |
+| Log shipper → Garage | server logs (errors, logins, pgaudit) + audit-chain anchors | HTTPS; separate bucket and key the database container never holds |
+| Garage → test server | latest backup, decrypted and replayed | test server has no network port, only `docker exec` reaches it |
+| Dotted lines | setup and local access | one-shot init containers, Unix socket (never leaves the host) |
+
 ---
 
 ## 1. Quick Start
@@ -263,7 +319,8 @@ medivault/
 ├── infra/
 │   ├── postgres.Dockerfile         # postgres:16 + pgaudit + pgBackRest
 │   ├── db-entrypoint.sh            # Starts backup-loop.sh inside the DB container
-│   ├── backup-loop.sh              # Full/incr backups, encrypted on the DB server
+│   ├── backup-loop.sh              # Full/incr backups to repo1 (Garage) + repo2 (local), encrypted on the DB server
+│   ├── backup-mirror.sh            # On-site mirror of repo2 (read-only source, no network)
 │   ├── log-shipper.sh              # Ships + prunes logs, saves audit anchors
 │   ├── verify-audit.sh             # In-DB chain check + off-box anchor check
 │   ├── test-entrypoint.sh          # Test server: restore latest backup, then start
@@ -305,7 +362,7 @@ pg_hba.conf rules (see `config/pg_hba.conf.template`):
 
 ## 11. Backups, Migration/Test Server & Logs
 
-### Backups — pgBackRest (physical) → Garage (S3)
+### Backups — pgBackRest (physical), 3 encrypted copies
 | Setting (.env) | Default | Meaning |
 |---|---|---|
 | `BACKUP_FULL_INTERVAL_MIN` | 15 | full backup interval (test value) |
@@ -313,19 +370,40 @@ pg_hba.conf rules (see `config/pg_hba.conf.template`):
 | `BACKUP_RETENTION_FULL` | 4 | full backups kept (older ones + their incrementals expire) |
 | `LOG_ROTATION_MIN` | 1 | new server log file every N minutes |
 | `LOG_KEEP_DAYS` | 7 | days to keep already-shipped logs locally |
+| `MIRROR_INTERVAL_MIN` | 5 | how often the on-site mirror copies the local repo |
+| `MIRROR_KEEP_DAYS` | 7 | days the on-site mirror keeps files after they expire elsewhere |
 | `BACKUP_ENC_KEY` | generated | AES-256-CBC passphrase for every repo file (backups **and** WAL) |
 
-Backups run **inside the database container** (`infra/backup-loop.sh`): pgBackRest reads the data files locally, compresses and AES-256-encrypts them there, and only ciphertext is sent to Garage. `medivault_logship` has no access to the data files, the backup key or the superuser password; it connects as the auditor `aud_smith`.
+Backups run **inside the database container** (`infra/backup-loop.sh`): pgBackRest reads the data files locally, compresses and AES-256-encrypts them there, and writes each backup to two repositories. A mirror container then keeps a third copy:
+
+| Copy | Where | Written by | Survives |
+|---|---|---|---|
+| 1. `repo2` | `/var/lib/pgbackrest` in `medivault_postgres` (volume `pgbackrest-local`) | pgBackRest, every backup + all WAL | Garage outage; fastest restore |
+| 2. `repo1` | Garage bucket `medivault-backups` (S3, over HTTPS) | pgBackRest, every backup + all WAL | loss of the DB container and its volumes |
+| 3. on-site mirror | `medivault_backup_mirror` (volume `backup-onsite`) | `infra/backup-mirror.sh`, copies `repo2` every `MIRROR_INTERVAL_MIN` | `repo2` being wiped or corrupted; Garage outage |
+
+All three hold the same ciphertext; none can be read without `BACKUP_ENC_KEY`. The mirror is deliberately weak in privileges: it mounts `repo2` **read-only**, has **no network** and **no keys**, and uses `copy` (not `sync`), so deleting backups in the DB container does not delete its copy. It copies from the local repo rather than from S3 because pulling data back out of a cloud bucket is billed (egress); uploads to S3 are free. `medivault_logship` has no access to the data files, the backup key or the superuser password; it connects as the auditor `aud_smith`.
 
 WAL is archived continuously (`archive_timeout=60`), so restores are point-in-time, not just to the last backup.
 
 ```bash
-docker exec -u postgres medivault_postgres pgbackrest info               # list backups
+docker exec -u postgres medivault_postgres pgbackrest info               # list backups in repo1 + repo2
 docker exec -u postgres medivault_postgres pgbackrest --type=full backup # on-demand backup
-docker logs medivault_postgres | grep "\[backup\]"                     # backup history
+docker logs medivault_postgres | grep "\[backup\]"                     # backup history (per repo)
+docker logs medivault_backup_mirror                                    # on-site mirror status
 ```
 
 **Access control:** Garage has no public buckets. S3 user `postgres` (secret = sha256 of `POSTGRES_PASSWORD`) is the only key on `medivault-backups`; S3 user `audit-shipper` is the only key on `medivault-audit` and is held only by `medivault_logship` — the DB container never sees it.
+
+**Restore from the on-site copy alone** (Garage and the DB container both gone). Run from the project folder; it starts a throwaway Postgres that sees only the mirror volume:
+
+```bash
+docker run --rm -it --network none -u postgres -v medivault_backup-onsite:/onsite:ro \
+  -e PGBACKREST_STANZA=medivault -e PGBACKREST_REPO1_PATH=/onsite/pgbackrest \
+  -e PGBACKREST_REPO1_CIPHER_TYPE=aes-256-cbc -e PGBACKREST_REPO1_CIPHER_PASS="<BACKUP_ENC_KEY from .env>" \
+  -e PGBACKREST_PG1_PATH=/tmp/restored -e PGBACKREST_LOG_LEVEL_FILE=off \
+  --entrypoint sh medivault-postgres:16 -c "pgbackrest restore --archive-mode=off && bash"
+```
 
 ### Migration / test server
 `medivault_test` restores the latest encrypted backup on first start (proving backups actually restore), with archiving off so it never writes to the production repo. Run migrations there first, then on production.

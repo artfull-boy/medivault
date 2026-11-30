@@ -40,6 +40,14 @@ services:
       <<: *pgbackrest-env
       BACKUP_FULL_INTERVAL_MIN: ${BACKUP_FULL_INTERVAL_MIN:-15}
       BACKUP_INCR_INTERVAL_MIN: ${BACKUP_INCR_INTERVAL_MIN:-5}
+      # Second, local repository in this container (own volume, same AES-256 key). Only the DB
+      # container defines it: the test server keeps restoring from Garage (repo1).
+      BACKUP_REPOS: "1 2"
+      PGBACKREST_REPO2_TYPE: posix
+      PGBACKREST_REPO2_PATH: /var/lib/pgbackrest
+      PGBACKREST_REPO2_CIPHER_TYPE: aes-256-cbc
+      PGBACKREST_REPO2_CIPHER_PASS: ${BACKUP_ENC_KEY}
+      PGBACKREST_REPO2_RETENTION_FULL: ${BACKUP_RETENTION_FULL:-4}
       POSTGRES_USER: ${POSTGRES_USER:-postgres}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
       POSTGRES_DB: ${POSTGRES_DB:-medivault}
@@ -62,6 +70,7 @@ services:
       - pgdata:/var/lib/postgresql/data
       - pgsocket:/var/run/postgresql
       - pglogs:/var/log/postgresql
+      - pgbackrest-local:/var/lib/pgbackrest      # copy 1 of 3: local encrypted repo (repo2)
       - ./init-scripts:/docker-entrypoint-initdb.d:ro
       - ./config/pg_hba.conf:/etc/postgresql/pg_hba.conf:ro
       - ./config/postgresql.conf:/etc/postgresql/postgresql.conf:ro
@@ -152,6 +161,24 @@ services:
       medivault-net:
         ipv4_address: 172.28.0.14
 
+  # Copy 3 of 3: on-site mirror of the encrypted local repo (repo2). Reads it READ-ONLY, has no
+  # network and no keys; keeps its own copy even if the DB container's repo is wiped.
+  backup-mirror:
+    image: rclone/rclone:1.68.2
+    container_name: medivault_backup_mirror
+    restart: unless-stopped
+    network_mode: none
+    entrypoint: ["sh", "/backup-mirror.sh"]
+    environment:
+      MIRROR_INTERVAL_MIN: ${MIRROR_INTERVAL_MIN:-5}
+      MIRROR_KEEP_DAYS: ${MIRROR_KEEP_DAYS:-7}
+    volumes:
+      - ./infra/backup-mirror.sh:/backup-mirror.sh:ro
+      - pgbackrest-local:/source:ro
+      - backup-onsite:/onsite
+    depends_on:
+      - medivault-db
+
   # One-shot: lab CA + TLS certificates for Postgres and pgAdmin (skipped when they already exist).
   cert-init:
     <<: *pg-image
@@ -225,5 +252,7 @@ volumes:
   pgsocket:
   pglogs:
   certs:
+  pgbackrest-local:
+  backup-onsite:
   garage-meta:
   garage-data:
