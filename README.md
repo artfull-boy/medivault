@@ -263,6 +263,7 @@ medivault/
 ├── .gitignore
 ├── README.md
 ├── docs/readme/                    # SVG figures used in this README
+├── docs/brand/                     # MediVault logo: mark, wordmark lockup and app icon (SVG, PNG)
 ├── config/
 │   ├── postgresql.conf             # Logging, pgaudit, WAL archiving (main + test server)
 │   ├── pgadmin-servers.json        # Pre-registered pgAdmin servers (TLS verify-full)
